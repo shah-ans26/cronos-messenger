@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cronos Secure Messenger</title>
+    <script src="https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/tweetnacl-util@0.15.1/nacl-util.min.js"></script>
+    <style>
+        body { font-family: monospace; background: #0a0a0a; color: #00ff00; max-width: 600px; margin: 2rem auto; padding: 1rem; }
+        .card { background: #111; padding: 20px; border: 1px solid #00ff00; margin-bottom: 15px; }
+        #chatBox { height: 350px; border: 1px solid #333; overflow-y: auto; padding: 10px; margin-bottom: 10px; display: flex; flex-direction: column; }
+        .msg { padding: 8px; margin: 4px; max-width: 80%; word-break: break-all; }
+        .msg.you { color: #00ff00; align-self: flex-end; text-align: right; }
+        .msg.them { color: #aaa; align-self: flex-start; }
+        .msg.sys { color: #ffeb3b; align-self: center; font-size: 0.85rem; }
+        input { width: 70%; padding: 10px; background: #000; color: #00ff00; border: 1px solid #00ff00; }
+        button { padding: 10px 15px; background: #00ff00; color: #000; border: none; cursor: pointer; font-weight: bold; }
+        button:hover { background: #00cc00; }
+    </style>
+</head>
+<body>
+    <h2>CRONOS NODE</h2>
+
+    <div id="registerPanel" class="card">
+        <h3>Initialize Identity</h3>
+        <input type="text" id="usernameInput" placeholder="Enter an alias...">
+        <button onclick="connectAndRegister()">Connect</button>
+    </div>
+
+    <div id="searchPanel" class="card" style="display: none;">
+        <h3>Establish Uplink</h3>
+        <p>Logged in as: <strong id="currentUsername"></strong></p>
+        <input type="text" id="searchTargetInput" placeholder="Target alias...">
+        <button onclick="lookupUser()">Link</button>
+    </div>
+
+    <div id="chatPanel" class="card" style="display: none;">
+        <h3>Uplink: <span id="chattingWithUser" style="color:#fff;"></span></h3>
+        <div id="chatBox"></div>
+        <div style="display:flex;">
+            <input type="text" id="messageInput" placeholder="Encrypt message..." style="flex-grow:1;" onkeypress="if(event.key === 'Enter') sendMessage()">
+            <button onclick="sendMessage()">Transmit</button>
+        </div>
+    </div>
+
+    <script>
+        const myKeyPair = nacl.box.keyPair();
+        const myPublicKeyBase64 = nacl.util.encodeBase64(myKeyPair.publicKey);
+        
+        let ws;
+        let myUsername = "";
+        let recipientUsername = "";
+        let recipientPublicKey = null;
+
+        function connectAndRegister() {
+            myUsername = document.getElementById('usernameInput').value.trim();
+            if(!myUsername) return;
+
+            // CHANGE THIS URL TO YOUR RENDER APP LINK ONCE DEPLOYED (e.g. wss://cronos-app.onrender.com)
+            ws = new WebSocket('ws://localhost:8080');
+
+            ws.onopen = () => {
+                ws.send(JSON.stringify({ type: 'register', username: myUsername, publicKey: myPublicKeyBase64 }));
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+
+                if (data.type === 'registered') {
+                    document.getElementById('registerPanel').style.display = 'none';
+                    document.getElementById('searchPanel').style.display = 'block';
+                    document.getElementById('currentUsername').innerText = data.username;
+                } else if (data.type === 'lookup_response') {
+                    if (data.success) {
+                        recipientUsername = data.targetUsername;
+                        recipientPublicKey = nacl.util.decodeBase64(data.publicKey);
+                        document.getElementById('searchPanel').style.display = 'none';
+                        document.getElementById('chatPanel').style.display = 'block';
+                        document.getElementById('chattingWithUser').innerText = recipientUsername;
+                        appendMessage('sys', `E2EE lock established with ${recipientUsername}.`);
+                    } else {
+                        alert(data.message);
+                    }
+                } else if (data.type === 'incoming_message') {
+                    if (data.senderUsername === recipientUsername) {
+                        const nonce = nacl.util.decodeBase64(data.nonce);
+                        const encryptedMsg = nacl.util.decodeBase64(data.message);
+                        const senderPubKey = nacl.util.decodeBase64(data.senderPubKey);
+
+                        const decryptedBytes = nacl.box.open(encryptedMsg, nonce, senderPubKey, myKeyPair.secretKey);
+                        if (decryptedBytes) {
+                            appendMessage('them', `[${recipientUsername}]: ` + nacl.util.encodeUTF8(decryptedBytes));
+                        }
+                    }
+                } else if (data.type === 'error') {
+                    alert(data.message);
+                }
+            };
+        }
+
+        function lookupUser() {
+            const target = document.getElementById('searchTargetInput').value.trim();
+            if(!target || target === myUsername) return;
+            ws.send(JSON.stringify({ type: 'lookup', targetUsername: target }));
+        }
+
+        function sendMessage() {
+            const inputField = document.getElementById('messageInput');
+            const text = inputField.value.trim();
+            if (!text) return;
+
+            const nonce = nacl.randomBytes(24);
+            const messageBytes = nacl.util.decodeUTF8(text);
+            const encryptedBytes = nacl.box(messageBytes, nonce, recipientPublicKey, myKeyPair.secretKey);
+
+            ws.send(JSON.stringify({
+                type: 'encrypted_message',
+                recipientUsername: recipientUsername,
+                message: nacl.util.encodeBase64(encryptedBytes),
+                nonce: nacl.util.encodeBase64(nonce),
+                senderPubKey: myPublicKeyBase64
+            }));
+
+            appendMessage('you', `[You]: ` + text);
+            inputField.value = '';
+        }
+
+        function appendMessage(sender, text) {
+            const box = document.getElementById('chatBox');
+            const div = document.createElement('div');
+            div.className = 'msg ' + sender;
+            div.innerText = text;
+            box.appendChild(div);
+            box.scrollTop = box.scrollHeight;
+        }
+    </script>
+</body>
+</html>
